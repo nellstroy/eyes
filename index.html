@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Пиксельный глаз</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; touch-action: none; }
+  body { display: flex; align-items: center; justify-content: center; user-select: none; }
+  canvas { image-rendering: crisp-edges; image-rendering: pixelated; }
+</style>
+</head>
+<body>
+<canvas id="eye" aria-label="Пиксельный глаз"></canvas>
+
+<script>
+// ===== Настройки =====
+const SIZE = 40;                    // сетка в «логических» пикселях
+const MAX_X = 8, MAX_Y = 3;         // ход радужки от центра
+const FOLLOW = 0.12;                // плавность слежения
+const IDLE_MS = 3500;               // когда начинает оглядываться сам
+const SLEEP_MS = 25000;             // когда засыпает
+const BLINK_MS = 220;
+const SHUT_MS = 500, ANGER_MS = 4000; // зажмуривание и злость после тычка
+
+// Радужка: край, тёмный, основной, светлый, кольцо у зрачка
+const CALM  = ['#0b4f45', '#12805f', '#19a974', '#5cf0a8', '#d7e86a'];
+const ANGRY = ['#3d0303', '#8e0d0d', '#d9261c', '#ff7a2f', '#ffd23a'];
+
+// Сосуды на белке (правые — зеркальная копия левых)
+const LEFT_VEINS = [[4,21],[5,22],[6,21],[7,21],[8,20],[9,20],[6,23],[7,24],[8,24],[5,20],[6,19]];
+const VEINS = new Set([
+  ...LEFT_VEINS.map(([x, y]) => x + ',' + y),
+  ...LEFT_VEINS.map(([x, y]) => (39 - x) + ',' + (y - 1))
+]);
+
+const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const mix = (a, b, t) => {
+  const B = rgb(b);
+  return `rgb(${rgb(a).map((v, i) => Math.round(v + (B[i] - v) * t))})`;
+};
+const rand = (min, max) => min + Math.random() * (max - min);
+
+// ===== Форма глаза =====
+const C = SIZE / 2;
+const HALF_W = 17.5, TOP = 11, BOTTOM = 10;
+
+const canvas = document.getElementById('eye');
+const ctx = canvas.getContext('2d');
+canvas.width = canvas.height = SIZE;
+ctx.imageSmoothingEnabled = false;
+
+const curve = x => Math.max(0, 1 - ((x + 0.5 - C) / HALF_W) ** 2);
+const closedY = x => C + 3.5 * curve(x); // линия смыкания век
+
+// Виден ли пиксель между веками (open: 1 — открыт, 0 — закрыт)
+function inside(x, y, open) {
+  const k = curve(x);
+  if (k === 0) return false;
+  const mid = closedY(x);
+  const top = mid + (C - TOP * k ** 0.8 - mid) * open;
+  const bottom = mid + (C + BOTTOM * k ** 0.9 - mid) * open;
+  return y + 0.5 > top && y + 0.5 < bottom;
+}
+
+// ===== Состояние =====
+const gaze = { x: 0, y: 0 }, target = { x: 0, y: 0 };
+let lastMove = performance.now(), prev = lastMove;
+let nextLook = 0, nextBlink = lastMove + 2000;
+let lids = 1, pupil = 3.6, pupilGoal = 3.6, anger = 0;
+let pokedAt = -Infinity, wokeAt = -Infinity;
+
+// ===== Цвет одного пикселя =====
+function colorAt(x, y, f) {
+  if (!inside(x, y, 1)) { // контур, верхнее веко толще
+    const edge = inside(x - 1, y, 1) || inside(x + 1, y, 1) || inside(x, y - 1, 1) ||
+                 inside(x, y + 1, 1) || inside(x, y + 2, 1);
+    return edge ? '#6a3f52' : null;
+  }
+  if (!inside(x, y, f.open)) { // веко
+    const lash = inside(x, y + 1, f.open) || inside(x, y - 1, f.open) ||
+                 (f.open < 0.2 && Math.abs(y + 0.5 - closedY(x)) <= 0.5);
+    return lash ? '#8a5169' : '#2c1a24';
+  }
+
+  const dx = x + 0.5 - f.ix, dy = y + 0.5 - f.iy;
+  if (x >= f.gx && x < f.gx + 2 && y >= f.gy && y < f.gy + 2) return '#fff'; // блик
+  if (dx === 2.5 && dy === 2.5) return '#fff';
+
+  // Зрачок: от злости вытягивается в вертикальную щель
+  const p = Math.hypot(dx * (1 + anger * 1.8), dy * (1 - anger * 0.35));
+  if (p < pupil) return '#000';
+
+  const d = Math.hypot(dx, dy);
+  if (d < 7.6) { // радужка с прожилками
+    const [edge, dark, base, light, ring] = f.iris;
+    if (d > 6.2) return edge;
+    if (p < pupil + 1.1) return ring;
+    const a = Math.atan2(dy, dx);
+    const fiber = Math.sin(a * 11) + Math.sin(a * 7 + 2);
+    if (fiber > 0.8 || (dy > 3 && (x + y) % 2)) return light;
+    if (fiber < -0.8 || dy < -3.5) return dark;
+    return base;
+  }
+
+  if (VEINS.has(x + ',' + y)) return f.vein;
+
+  // Объём белка: тень у век и дизеринг к уголкам
+  const nearEdge = !inside(x, y - 2, f.open) || !inside(x, y + 1, f.open);
+  const far = Math.abs(x + 0.5 - C);
+  return nearEdge || far > 14 || (far > 11 && (x + y) % 2) ? '#bcc3d4' : '#eef1f6';
+}
+
+// ===== Ввод =====
+function onPointer(e) {
+  const now = performance.now();
+  if (now - lastMove > SLEEP_MS) wokeAt = now; // разбудили
+  lastMove = now;
+  const x = (e.clientX - innerWidth / 2) / (innerWidth * 0.35);
+  const y = (e.clientY - innerHeight / 2) / (innerHeight * 0.35);
+  const dist = Math.hypot(x, y), len = Math.max(1, dist);
+  target.x = x / len * MAX_X;
+  target.y = y / len * MAX_Y;
+  pupilGoal = 4.8 - Math.min(dist, 1) * 2; // чем ближе, тем шире зрачок
+}
+
+function onDown(e) {
+  onPointer(e);
+  const r = canvas.getBoundingClientRect();
+  const x = (e.clientX - r.left - r.width / 2) / (r.width * 0.43);
+  const y = (e.clientY - r.top - r.height / 2) / (r.height * 0.27);
+  if (Math.hypot(x, y) < 1) pokedAt = performance.now(); // тычок в глаз
+}
+addEventListener('pointermove', onPointer);
+addEventListener('pointerdown', onDown);
+
+// ===== Самостоятельное оглядывание =====
+const LOOKS = [[-1,0], [1,0], [0,-1], [0,1], [0,0], [-.7,-.7], [.7,-.7], [-.7,.7], [.7,.7]];
+
+function lookAround(now) {
+  if (now < nextLook) return;
+  const [x, y] = LOOKS[Math.floor(Math.random() * LOOKS.length)];
+  target.x = x * MAX_X;
+  target.y = y * MAX_Y;
+  pupilGoal = rand(3, 4.4);
+  nextLook = now + rand(600, 2200);
+}
+
+function blink(now) {
+  const p = (now - nextBlink) / BLINK_MS;
+  if (p < 0) return 1;
+  if (p >= 1) { nextBlink = now + rand(2500, 6000); return 1; }
+  return Math.abs(1 - 2 * p);
+}
+
+// ===== Отрисовка =====
+function draw(open) {
+  const f = {
+    open,
+    ix: Math.round(C + gaze.x), iy: Math.round(C + gaze.y),
+    gx: Math.round(C - 3 + gaze.x * 0.7), gy: Math.round(C - 3 + gaze.y * 0.5),
+    iris: CALM.map((c, i) => mix(c, ANGRY[i], anger)),
+    vein: mix('#e2bcc2', '#d3202a', anger)
+  };
+  ctx.clearRect(0, 0, SIZE, SIZE);
+  for (let y = 0; y < SIZE; y++) {
+    for (let x = 0; x < SIZE; x++) {
+      const color = colorAt(x, y, f);
+      if (!color) continue;
+      ctx.fillStyle = color;
+      ctx.fillRect(x, y, 1, 1);
+    }
+  }
+}
+
+// Летящие пиксельные «Z» во сне
+function drawZ(now) {
+  ctx.fillStyle = '#8fa4ff';
+  for (let i = 0; i < 3; i++) {
+    const t = (now / 2400 + i / 3) % 1;
+    const s = t < 0.5 ? 3 : 4;
+    const x = Math.round(29 + t * 7), y = Math.round(7 - t * 7);
+    ctx.globalAlpha = 1 - t;
+    ctx.fillRect(x, y, s, 1);
+    ctx.fillRect(x, y + s - 1, s, 1);
+    for (let j = 1; j < s - 1; j++) ctx.fillRect(x + s - 1 - j, y + j, 1, 1);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ===== Главный цикл =====
+function frame(now) {
+  const dt = Math.max(0, Math.min(now - prev, 100));
+  prev = now;
+  const ease = s => 1 - Math.pow(1 - s, dt / 16.67);
+
+  const idle = now - lastMove;
+  const sincePoke = now - pokedAt;
+  const shut = sincePoke < SHUT_MS;
+  const drowsy = idle > SLEEP_MS - 6000, asleep = idle > SLEEP_MS;
+  anger = shut ? 1 : Math.max(0, 1 - (sincePoke - SHUT_MS) / ANGER_MS);
+
+  if (idle > IDLE_MS && !asleep) lookAround(now);
+
+  // Положение век
+  let lidGoal = asleep ? 0 : drowsy ? 0.5 : 1;
+  if (anger > 0) lidGoal = 1 - anger * 0.25;
+  if (shut) lidGoal = 0;
+  lids += (lidGoal - lids) * ease(shut ? 0.45 : drowsy ? 0.03 : 0.2);
+
+  // Зрачок: спросонья сужается
+  const goal = anger > 0 ? 3.6 : now - wokeAt < 900 ? 2.2 : pupilGoal;
+  pupil += (goal - pupil) * ease(0.1);
+
+  gaze.x += (target.x - gaze.x) * ease(FOLLOW);
+  gaze.y += (target.y - gaze.y) * ease(FOLLOW);
+
+  draw(lids * blink(now));
+  if (asleep && lids < 0.1) drawZ(now);
+
+  // Дыхание и дрожь от злости
+  const shake = anger > 0.3 ? Math.round(rand(-1, 1) * anger * 5) : 0;
+  const breath = Math.round(Math.sin(now / (asleep ? 1500 : 900)) * (asleep ? 4 : 2));
+  canvas.style.transform = `translate(${shake}px, ${breath}px)`;
+  requestAnimationFrame(frame);
+}
+
+// Целочисленный масштаб, чтобы пиксели были одинаковыми
+function resize() {
+  const fit = Math.min(innerWidth * 0.95, innerHeight * 0.95, 400);
+  canvas.style.width = canvas.style.height = SIZE * Math.max(1, Math.floor(fit / SIZE)) + 'px';
+}
+addEventListener('resize', resize);
+
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
